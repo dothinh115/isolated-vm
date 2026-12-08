@@ -1,4 +1,6 @@
 #include "environment.h"
+#include "node_wrapper.h"
+#include "execution.h"
 #include "allocator.h"
 #include "inspector.h"
 #include "isolate/cpu_profile_manager.h"
@@ -7,6 +9,7 @@
 #include "runnable.h"
 #include "external_copy/external_copy.h"
 #include "scheduler.h"
+#include "v8_version.h"
 #include "lib/suspend.h"
 #include <algorithm>
 #include <chrono>
@@ -88,18 +91,18 @@ namespace {
  * HeapCheck implementation
  */
 IsolateEnvironment::HeapCheck::HeapCheck(IsolateEnvironment& env, bool force) :
-		env{env}, extra_size_before{env.extra_allocated_memory}, force{force} {
+		env{env}, extra_size_before{env.GetExtraAllocatedMemory()}, force{force} {
 }
 
 void IsolateEnvironment::HeapCheck::Epilogue() {
-	if (!env.nodejs_isolate && (force || env.extra_allocated_memory != extra_size_before)) {
+	if (!env.nodejs_isolate && (force || env.GetExtraAllocatedMemory() != extra_size_before)) {
 		Isolate* isolate = env.GetIsolate();
 		HeapStatistics heap;
 		isolate->GetHeapStatistics(&heap);
-		if (heap.used_heap_size() + env.extra_allocated_memory > env.memory_limit) {
+		if (heap.used_heap_size() + env.GetExtraAllocatedMemory() > env.memory_limit) {
 			isolate->LowMemoryNotification();
 			isolate->GetHeapStatistics(&heap);
-			if (heap.used_heap_size() + env.extra_allocated_memory > env.memory_limit) {
+			if (heap.used_heap_size() + env.GetExtraAllocatedMemory() > env.memory_limit) {
 				env.hit_memory_limit = true;
 				env.Terminate();
 				throw FatalRuntimeError("Isolate was disposed during execution due to memory limit");
@@ -154,16 +157,33 @@ void IsolateEnvironment::PromiseRejectCallback(PromiseRejectMessage rejection) {
 		that.unhandled_promise_rejections.emplace_back(that.isolate, rejection.GetPromise());
 		that.unhandled_promise_rejections.back().SetWeak();
 	} else if (event == kPromiseHandlerAddedAfterReject) {
-		that.PromiseWasHandled(rejection.GetPromise());
+		that.ForgetUnhandledRejection(rejection.GetPromise());
 	}
 }
 
-void IsolateEnvironment::PromiseWasHandled(v8::Local<v8::Promise> promise) {
+void IsolateEnvironment::ForgetUnhandledRejection(v8::Local<v8::Promise> promise) {
 	for (auto& handle : unhandled_promise_rejections) {
 		if (handle == promise) {
 			handle.Reset();
 		}
 	}
+}
+
+void IsolateEnvironment::PromiseWasHandled(v8::Local<v8::Promise> promise) {
+	if (promise->HasHandler()) {
+		return;
+	}
+#if !V8_AT_LEAST(14, 7, 126)
+	// Before v8 14.7 `MarkAsHandled` only flips the bit without dispatching `kPromiseHandlerAddedAfterReject`
+	// to the isolate's reject callback. nodejs tracks pending rejections in JS and only learns that a
+	// rejection was handled through that callback, so hand it the event it would have received.
+	if (nodejs_isolate) {
+		node::PromiseRejectCallback(PromiseRejectMessage{promise, kPromiseHandlerAddedAfterReject, Undefined(isolate)});
+	} else {
+		ForgetUnhandledRejection(promise);
+	}
+#endif
+	promise->MarkAsHandled();
 }
 
 auto IsolateEnvironment::CodeGenCallback(Local<Context> /*context*/, Local<Value> source) -> ModifyCodeGenerationFromStringsResult {
@@ -186,7 +206,7 @@ void IsolateEnvironment::MarkSweepCompactEpilogue(Isolate* isolate, GCType /*gc_
 	auto* that = static_cast<IsolateEnvironment*>(data);
 	HeapStatistics heap;
 	that->isolate->GetHeapStatistics(&heap);
-	size_t total_memory = heap.used_heap_size() + that->extra_allocated_memory;
+	size_t total_memory = heap.used_heap_size() + that->GetExtraAllocatedMemory();
 	size_t memory_limit = that->memory_limit + that->misc_memory_size;
 	if (total_memory > memory_limit) {
 		if ((gc_flags & (GCCallbackFlags::kGCCallbackFlagCollectAllAvailableGarbage | GCCallbackFlags::kGCCallbackFlagForced)) == 0) {
@@ -225,7 +245,7 @@ auto IsolateEnvironment::NearHeapLimitCallback(void* data, size_t current_heap_l
 	that->did_adjust_heap_limit = true;
 	HeapStatistics heap;
 	that->isolate->GetHeapStatistics(&heap);
-	if (heap.used_heap_size() + that->extra_allocated_memory > that->memory_limit + that->misc_memory_size) {
+	if (heap.used_heap_size() + that->GetExtraAllocatedMemory() > that->memory_limit + that->misc_memory_size) {
 		that->RequestMemoryPressureNotification(MemoryPressureLevel::kCritical, true);
 	} else {
 		that->RequestMemoryPressureNotification(MemoryPressureLevel::kModerate, true);
@@ -261,6 +281,58 @@ void IsolateEnvironment::CheckMemoryPressure() {
 	}
 }
 
+void IsolateEnvironment::RunTask(Runnable& task) {
+	if (nodejs_isolate) {
+		// Run the task the way node runs any callback from the event loop. Closing the scope drains
+		// the microtask queue and the `process.nextTick` queue. Before nodejs/node#62969 (26.4.0) node
+		// also did this on every loop iteration, which hid tasks that left work in either queue.
+		HandleScope handle_scope{isolate};
+		Context::Scope context_scope{DefaultContext()};
+		node::CallbackScope callback_scope{isolate, Object::New(isolate), {0, 0}};
+		task.Run();
+	} else {
+		task.Run();
+	}
+}
+
+auto IsolateEnvironment::GetTaskRunner() -> std::shared_ptr<IsolateTaskRunner> {
+	if (Executor::GetCurrentEnvironment() == this && current_execution) {
+		current_execution->MarkTaskRunnerRequested();
+		return std::make_shared<IsolateTaskRunner>(shared_from_this(), current_execution);
+	}
+	return task_runner;
+}
+
+void IsolateEnvironment::ReleaseBackgroundKeepalive() {
+	if (background_keepalive.exchange(false)) {
+		scheduler->DecrementUvRef();
+	}
+}
+
+void IsolateEnvironment::SyncBackgroundTasks(const std::shared_ptr<Execution>& execution) {
+	if (nodejs_isolate) {
+		return;
+	}
+	if (terminated || !isolate->HasPendingBackgroundTasks()) {
+		background_executions.clear();
+		ReleaseBackgroundKeepalive();
+		return;
+	}
+	if (!background_keepalive.exchange(true)) {
+		scheduler->IncrementUvRef();
+	}
+	if (execution && execution->WasTaskRunnerRequested()) {
+		if (execution->HasFailed()) {
+			execution->FailTimeout();
+		} else {
+			execution->Retain();
+		}
+		if (std::find(background_executions.begin(), background_executions.end(), execution) == background_executions.end()) {
+			background_executions.push_back(execution);
+		}
+	}
+}
+
 void IsolateEnvironment::AsyncEntry() {
 	Executor::Lock lock(*this);
 	if (!nodejs_isolate) {
@@ -279,6 +351,7 @@ void IsolateEnvironment::AsyncEntry() {
 		std::queue<unique_ptr<Runnable>> tasks;
 		std::queue<unique_ptr<Runnable>> handle_tasks;
 		std::queue<unique_ptr<Runnable>> interrupts;
+		bool done = false;
 		{
 			// Grab current tasks
 			auto lock = scheduler->Lock();
@@ -287,27 +360,32 @@ void IsolateEnvironment::AsyncEntry() {
 			interrupts = ExchangeDefault(lock->interrupts);
 			if (tasks.empty() && handle_tasks.empty() && interrupts.empty()) {
 				lock->DoneRunning();
-				return;
+				done = true;
 			}
+		}
+		if (done) {
+			SyncBackgroundTasks();
+			return;
 		}
 
 		// Execute interrupt tasks
 		while (!interrupts.empty()) {
-			interrupts.front()->Run();
+			RunTask(*interrupts.front());
 			interrupts.pop();
 		}
 
 		// Execute handle tasks
 		while (!handle_tasks.empty()) {
-			handle_tasks.front()->Run();
+			RunTask(*handle_tasks.front());
 			handle_tasks.pop();
 		}
 
 		// Execute tasks
 		while (!tasks.empty()) {
-			tasks.front()->Run();
+			RunTask(*tasks.front());
 			tasks.pop();
 			if (terminated) {
+				SyncBackgroundTasks();
 				return;
 			}
 			CheckMemoryPressure();
@@ -450,6 +528,8 @@ IsolateEnvironment::~IsolateEnvironment() {
 			}
 			assert(weak_persistents.empty());
 			unhandled_promise_rejections.clear();
+			background_executions.clear();
+			ReleaseBackgroundKeepalive();
 			// Destroy outstanding tasks. Do this here while the executor lock is up.
 			auto scheduler_lock = scheduler->Lock();
 			ExchangeDefault(scheduler_lock->interrupts);
@@ -511,11 +591,7 @@ auto IsolateEnvironment::TaskEpilogue() -> std::unique_ptr<ExternalCopy> {
 }
 
 auto IsolateEnvironment::GetLimitedAllocator() const -> LimitedAllocator* {
-	if (nodejs_isolate) {
-		return nullptr;
-	} else {
-		return static_cast<LimitedAllocator*>(allocator_ptr.get());
-	}
+	return allocator_ptr.get();
 }
 
 void IsolateEnvironment::EnableInspectorAgent() {
@@ -554,6 +630,7 @@ auto IsolateEnvironment::GetWallTime() -> std::chrono::nanoseconds {
 void IsolateEnvironment::Terminate() {
 	assert(!nodejs_isolate);
 	terminated = true;
+	ReleaseBackgroundKeepalive();
 
 	// Destroy inspector session
 	{

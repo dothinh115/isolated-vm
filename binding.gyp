@@ -1,4 +1,5 @@
 {
+	'variables': { 'ivm_build_tests%': 0 },
 	'target_defaults': {
 		'default_configuration': 'Release',
 		'configurations': {
@@ -10,7 +11,7 @@
 					'GCC_ENABLE_CPP_EXCEPTIONS': 'YES',
 					'GCC_GENERATE_DEBUGGING_SYMBOLS': 'YES',
 					'CLANG_CXX_LANGUAGE_STANDARD': 'c++20',
-					'MACOSX_DEPLOYMENT_TARGET': '10.12',
+					'MACOSX_DEPLOYMENT_TARGET': '11.00',
 				},
 				'msvs_settings': {
 					# For some reason the LTO changes they made here leak into this build.
@@ -73,9 +74,6 @@
 					},
 				},
 			},
-			'conditions': [
-				[ 'OS == "linux"', { 'defines': [ 'USE_CLOCK_THREAD_CPUTIME_ID' ] } ],
-			],
 			'sources': [
 				'src/external_copy/external_copy.cc',
 				'src/external_copy/serializer.cc',
@@ -85,6 +83,7 @@
 				'src/isolate/environment.cc',
 				'src/isolate/cpu_profile_manager.cc',
 				'src/isolate/executor.cc',
+				'src/isolate/execution.cc',
 				'src/isolate/holder.cc',
 				'src/isolate/inspector.cc',
 				'src/isolate/platform_delegate.cc',
@@ -108,6 +107,7 @@
 				'src/module/transferable.cc'
 			],
 			'conditions': [
+				[ 'OS == "linux"', { 'defines': [ 'USE_CLOCK_THREAD_CPUTIME_ID' ] } ],
 				[ 'OS != "win"', {
 					'dependencies': [ 'nortti' ],
 					'sources/': [ [ 'exclude', '_nortti\\.cc$'] ],
@@ -125,5 +125,13 @@
 				'src/isolate/allocator_nortti.cc',
 			],
 		},
+	],
+	'conditions': [
+		[ 'ivm_build_tests == 1', {
+			'targets': [ {
+				'target_name': 'wasm_async_probe',
+				'sources': [ 'tests/native/wasm_async_probe.cc' ],
+			} ],
+		} ],
 	],
 }

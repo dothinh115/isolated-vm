@@ -1,6 +1,6 @@
 {
   "name": "@enfyra/isolated-vm",
-  "version": "7.0.7",
+  "version": "7.0.8",
   "packageManager": "yarn@4.17.0",
   "description": "Access to multiple isolates",
   "main": "isolated-vm.js",

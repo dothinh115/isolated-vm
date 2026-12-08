@@ -1,5 +1,13 @@
 # Changelog
 
+## v7.0.8
+
+### Bug Fixes
+
+- Synced upstream `laverdet/isolated-vm` through `552b6b3e`, including allocator write-after-free protection (`#580`), serialization bounds checks, `applySyncPromise` stack-corruption fix (`#588`), Node 26 `CallbackScope` / `process.nextTick` draining (`#592`), upstream `PromiseWasHandled` rejection tracking (`df7954f9`), worker persistent teardown hardening (`#464`), and Linux `USE_CLOCK_THREAD_CPUTIME_ID` fix (`#596`).
+- Replaced untimed V8 foreground task waking with an `Execution` / `ExecutionScope` deadline model so async WebAssembly compilation/instantiation and async result deliveries share one immutable steady-clock deadline, finish native cleanup under termination on expiry, keep `IsolateTaskRunner` strictly weak-referenced (with background keepalive gated by `v8::Isolate::HasPendingBackgroundTasks()` so GC-cached runners and untimed idle promises never pin the event loop), and null-guard `default_holder` UV ref ownership.
+- Rebuilt Node 24 (`abi137`) and Node 26 (`abi147`) Linux musl (`linux-x64`, `linux-arm64`) and macOS ARM64 (`darwin-arm64`) prebuilds.
+
 ## v7.0.7
 
 ### Features

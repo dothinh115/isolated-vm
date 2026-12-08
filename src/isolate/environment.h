@@ -4,6 +4,7 @@
 #include <v8.h>
 #include <uv.h>
 
+#include "allocator.h"
 #include "executor.h"
 #include "holder.h"
 #include "remote_handle.h"
@@ -40,6 +41,7 @@ class IsolateEnvironment : public std::enable_shared_from_this<IsolateEnvironmen
 	friend class ExternalCopyString;
 
 	friend class Executor;
+	friend class ExecutionScope;
 	friend class InspectorAgent;
 	friend class InspectorSession;
 	friend class IsolateHolder;
@@ -90,16 +92,18 @@ class IsolateEnvironment : public std::enable_shared_from_this<IsolateEnvironmen
 		std::shared_ptr<IsolateDisposeWait> dispose_wait{std::make_shared<IsolateDisposeWait>()};
 		std::weak_ptr<IsolateHolder> holder;
 		std::shared_ptr<IsolateTaskRunner> task_runner;
+		std::shared_ptr<class Execution> current_execution;
+		std::vector<std::shared_ptr<class Execution>> background_executions;
+		std::atomic<bool> background_keepalive{false};
 		std::unique_ptr<class InspectorAgent> inspector_agent;
 		v8::Persistent<v8::Context> default_context;
-		std::shared_ptr<v8::ArrayBuffer::Allocator> allocator_ptr;
+		std::shared_ptr<LimitedAllocator> allocator_ptr;
 		std::shared_ptr<v8::BackingStore> snapshot_blob_ptr;
 		v8::StartupData startup_data{};
 		void* timer_holder = nullptr;
 		size_t memory_limit = 0;
 		size_t initial_heap_size_limit = 0;
 		size_t misc_memory_size = 0;
-		std::atomic<size_t> extra_allocated_memory = 0;
 		v8::MemoryPressureLevel memory_pressure = v8::MemoryPressureLevel::kNone;
 		v8::MemoryPressureLevel last_memory_pressure = v8::MemoryPressureLevel::kNone;
 		bool hit_memory_limit = false;
@@ -141,6 +145,7 @@ class IsolateEnvironment : public std::enable_shared_from_this<IsolateEnvironmen
 		 * contexts so we have to handle that ourselves.
 		 */
 		static void PromiseRejectCallback(v8::PromiseRejectMessage rejection);
+		void ForgetUnhandledRejection(v8::Local<v8::Promise> promise);
 	public:
 		void PromiseWasHandled(v8::Local<v8::Promise> promise);
 
@@ -217,8 +222,12 @@ class IsolateEnvironment : public std::enable_shared_from_this<IsolateEnvironmen
 			return *scheduler;
 		}
 
-		auto GetTaskRunner() -> const std::shared_ptr<IsolateTaskRunner>& {
-			return task_runner;
+		auto GetTaskRunner() -> std::shared_ptr<IsolateTaskRunner>;
+		void SyncBackgroundTasks(const std::shared_ptr<Execution>& execution = {});
+		void ReleaseBackgroundKeepalive();
+
+		auto GetCurrentExecution() const -> const std::shared_ptr<Execution>& {
+			return current_execution;
 		}
 
 		/**
@@ -252,6 +261,7 @@ class IsolateEnvironment : public std::enable_shared_from_this<IsolateEnvironmen
 		 * Called by Scheduler when there is work to be done in this isolate.
 		 */
 		void AsyncEntry();
+		void RunTask(Runnable& task);
 	private:
 		template <std::queue<std::unique_ptr<Runnable>> Scheduler::*Tasks>
 		void InterruptEntryImplementation();
@@ -268,7 +278,7 @@ class IsolateEnvironment : public std::enable_shared_from_this<IsolateEnvironmen
 		/**
 		 * Get allocator used by this isolate. Will return nullptr for the default isolate.
 		 */
-		auto GetLimitedAllocator() const -> class LimitedAllocator*;
+		auto GetLimitedAllocator() const -> LimitedAllocator*;
 
 		/**
 		 * Get the initial v8 heap_size_limit when the isolate was created.
@@ -307,10 +317,13 @@ class IsolateEnvironment : public std::enable_shared_from_this<IsolateEnvironmen
 		 * isolates.
 		 */
 		auto GetExtraAllocatedMemory() const -> size_t {
-			return extra_allocated_memory;
+			return allocator_ptr ? allocator_ptr->GetExtraAllocatedMemory() : 0;
 		}
+
 		void AdjustExtraAllocatedMemory(int size) {
-			extra_allocated_memory += size;
+			if (allocator_ptr) {
+				allocator_ptr->AdjustAllocatedSize(size);
+			}
 		}
 
 		/**
