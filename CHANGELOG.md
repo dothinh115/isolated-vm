@@ -1,5 +1,12 @@
 # Changelog
 
+## v7.0.9
+
+### Bug Fixes
+
+- Released retained `Execution` timers and libuv event-loop refs immediately on `isolate.dispose()` (`IsolateEnvironment::~IsolateEnvironment()`) and atomically in `DeadlineWake::Run()` when the owning isolate is already terminated or disposed, preventing permanent `uv_ref` leaks when a pending host `TransferablePromise` outlives the child isolate.
+- Rebuilt Node 24 (`abi137`) and Node 26 (`abi147`) Linux musl (`linux-x64`, `linux-arm64`) and macOS ARM64 (`darwin-arm64`) prebuilds.
+
 ## v7.0.8
 
 ### Bug Fixes

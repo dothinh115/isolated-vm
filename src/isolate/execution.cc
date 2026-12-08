@@ -31,23 +31,13 @@ class DeadlineWake final : public Runnable {
 				auto lock = current->GetScheduler().Lock();
 				lock->tasks.push(std::make_unique<DeadlineTask>(execution));
 				lock->WakeIsolate(std::move(current));
+			} else if (auto current_execution = execution.lock()) {
+				current_execution->ReleaseKeepalive();
 			}
 		}
 	private:
 		std::weak_ptr<IsolateEnvironment> env;
 		std::weak_ptr<Execution> execution;
-};
-
-class ReleaseTask final : public Runnable {
-	public:
-		explicit ReleaseTask(std::weak_ptr<IsolateHolder> holder) : holder{std::move(holder)} {}
-		void Run() final {
-			if (auto current = holder.lock()) {
-				LockedScheduler::DecrementUvRefForIsolate(current);
-			}
-		}
-	private:
-		std::weak_ptr<IsolateHolder> holder;
 };
 
 } // namespace
@@ -63,15 +53,20 @@ auto Execution::New(IsolateEnvironment& env, uint32_t timeout_ms) -> std::shared
 }
 
 void Execution::Retain() {
-	if (error || deadline == std::chrono::steady_clock::time_point::max() || retained) {
+	if (error || deadline == std::chrono::steady_clock::time_point::max() || retained.load(std::memory_order_relaxed)) {
+		return;
+	}
+	auto current_env = env.lock();
+	if (!current_env || current_env->terminated) {
 		return;
 	}
 	auto holder = default_holder.lock();
 	if (!holder) {
 		return;
 	}
-	retained = true;
+	retained.store(true, std::memory_order_release);
 	LockedScheduler::IncrementUvRefForIsolate(holder);
+	current_env->RegisterRetainedExecution(weak_from_this());
 	timer = std::make_unique<timer_t>(Remaining(), [weak_env = env,
 		weak_execution = weak_from_this(), runner = default_runner](void* next) {
 		if (auto current = runner.lock()) {
@@ -85,13 +80,15 @@ Execution::~Execution() {
 	Release();
 }
 
+void Execution::ReleaseKeepalive() {
+	if (retained.exchange(false, std::memory_order_acq_rel)) {
+		LockedScheduler::DecrementUvRefForIsolate(default_holder.lock());
+	}
+}
+
 void Execution::Release() {
 	timer.reset();
-	if (std::exchange(retained, false)) {
-		if (auto runner = default_runner.lock()) {
-			runner->PostTask(std::make_unique<ReleaseTask>(default_holder), v8::SourceLocation{});
-		}
-	}
+	ReleaseKeepalive();
 }
 
 void Execution::Run(const std::function<void()>& fn, bool finish_native_task) {

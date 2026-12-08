@@ -303,6 +303,13 @@ auto IsolateEnvironment::GetTaskRunner() -> std::shared_ptr<IsolateTaskRunner> {
 	return task_runner;
 }
 
+void IsolateEnvironment::RegisterRetainedExecution(std::weak_ptr<Execution> execution) {
+	std::erase_if(retained_executions, [](const auto& item) {
+		return item.expired();
+	});
+	retained_executions.push_back(std::move(execution));
+}
+
 void IsolateEnvironment::ReleaseBackgroundKeepalive() {
 	if (background_keepalive.exchange(false)) {
 		scheduler->DecrementUvRef();
@@ -528,6 +535,11 @@ IsolateEnvironment::~IsolateEnvironment() {
 			}
 			assert(weak_persistents.empty());
 			unhandled_promise_rejections.clear();
+			for (const auto& weak_execution : std::exchange(retained_executions, {})) {
+				if (auto execution = weak_execution.lock()) {
+					execution->Release();
+				}
+			}
 			background_executions.clear();
 			ReleaseBackgroundKeepalive();
 			// Destroy outstanding tasks. Do this here while the executor lock is up.

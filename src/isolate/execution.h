@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <memory>
@@ -20,6 +21,8 @@ class Execution : public std::enable_shared_from_this<Execution> {
 		auto operator=(const Execution&) = delete;
 
 		void Retain();
+		void Release();
+		void ReleaseKeepalive();
 		void MarkTaskRunnerRequested() { task_runner_requested = true; }
 		auto WasTaskRunnerRequested() const -> bool { return task_runner_requested; }
 		void Run(const std::function<void()>& fn, bool finish_native_task = false);
@@ -32,13 +35,12 @@ class Execution : public std::enable_shared_from_this<Execution> {
 
 	private:
 		Execution(IsolateEnvironment& env, uint32_t timeout_ms);
-		void Release();
 		std::weak_ptr<IsolateEnvironment> env;
 		std::weak_ptr<IsolateHolder> default_holder;
 		std::weak_ptr<v8::TaskRunner> default_runner;
 		std::chrono::steady_clock::time_point deadline;
 		std::unique_ptr<timer_t> timer;
-		bool retained = false;
+		std::atomic<bool> retained{false};
 		bool task_runner_requested = false;
 		std::shared_ptr<ExternalCopy> error;
 		std::unordered_map<const void*, std::function<void(std::shared_ptr<ExternalCopy>)>> watchers;

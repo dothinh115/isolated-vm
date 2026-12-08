@@ -94,6 +94,7 @@ class IsolateEnvironment : public std::enable_shared_from_this<IsolateEnvironmen
 		std::shared_ptr<IsolateTaskRunner> task_runner;
 		std::shared_ptr<class Execution> current_execution;
 		std::vector<std::shared_ptr<class Execution>> background_executions;
+		std::vector<std::weak_ptr<class Execution>> retained_executions;
 		std::atomic<bool> background_keepalive{false};
 		std::unique_ptr<class InspectorAgent> inspector_agent;
 		v8::Persistent<v8::Context> default_context;
@@ -223,6 +224,7 @@ class IsolateEnvironment : public std::enable_shared_from_this<IsolateEnvironmen
 		}
 
 		auto GetTaskRunner() -> std::shared_ptr<IsolateTaskRunner>;
+		void RegisterRetainedExecution(std::weak_ptr<Execution> execution);
 		void SyncBackgroundTasks(const std::shared_ptr<Execution>& execution = {});
 		void ReleaseBackgroundKeepalive();
 

@@ -15,6 +15,23 @@ async function run(mode) {
 		assert.deepStrictEqual(messages, [ 'pass' ]);
 		return;
 	}
+	if (mode === 'disposed-with-pending-host-promise') {
+		globalThis.neverSettles = new Promise(() => {});
+		const isolate = new ivm.Isolate({ memoryLimit: 32 });
+		try {
+			const context = isolate.createContextSync();
+			context.global.setSync('hang', new ivm.Reference(() => globalThis.neverSettles));
+			const value = await context.eval(`(async () => {
+				const pending = hang.apply(undefined, [], { result: { promise: true } });
+				pending.catch(() => {});
+				return 42;
+			})()`, { promise: true, timeout: 60000 });
+			assert.strictEqual(value, 42);
+		} finally {
+			isolate.dispose();
+		}
+		return;
+	}
 	if (mode === 'gc-cached-runner') {
 		globalThis.heldIsolate = new ivm.Isolate({ memoryLimit: 32 });
 		globalThis.heldContext = heldIsolate.createContextSync();
@@ -123,7 +140,7 @@ async function run(mode) {
 }
 
 if (!process.argv[2]) {
-	runCases(__filename, [ 'gc-cached-runner', 'unbounded-promise-exit', 'completed-background-exit', 'no-keepalive', 'dispose', 'dispose-deadline', 'timeout-exit', 'ignored-timeout', 'dispose-idle-promise', 'expired-side-effects', 'expired-start', 'pending-probe', 'expired-compilation', 'repeat-timeout', 'late-host-result', 'overlap', 'worker', 'worker-timeout' ]);
+	runCases(__filename, [ 'disposed-with-pending-host-promise', 'gc-cached-runner', 'unbounded-promise-exit', 'completed-background-exit', 'no-keepalive', 'dispose', 'dispose-deadline', 'timeout-exit', 'ignored-timeout', 'dispose-idle-promise', 'expired-side-effects', 'expired-start', 'pending-probe', 'expired-compilation', 'repeat-timeout', 'late-host-result', 'overlap', 'worker', 'worker-timeout' ]);
 } else {
 	run(process.argv[2]).then(() => {
 		if (isMainThread) console.log('pass');
